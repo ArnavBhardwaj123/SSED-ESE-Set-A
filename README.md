@@ -213,3 +213,133 @@ An example error-rate expression, if the relevant metric labels are available:
 ---
 
 Best of Luck
+
+---
+
+# Submission: Setup, URLs and Verification
+
+## Images (Docker Hub)
+
+| Component | Image |
+|---|---|
+| Backend | `arnavbhardwaj123/bookstore-backend:1.0.1` |
+| Frontend | `arnavbhardwaj123/bookstore-frontend:1.0.0` |
+
+## Application URLs
+
+| Component | URL | Exposed by |
+|---|---|---|
+| Online Bookstore | http://localhost:30080 | `frontend` Service (NodePort 30080) |
+| Book API | http://localhost:30080/api/books | Nginx in the frontend proxies `/api` to the `backend` Service |
+| Backend metrics | http://localhost:30080/metrics | Nginx proxy to `backend:3000/metrics` |
+| Prometheus | http://localhost:30090 | `prometheus` Service (NodePort 30090) |
+| Grafana | http://localhost:30030 (`admin` / `Bookstore2026`) | `grafana` Service (NodePort 30030) |
+| Ingress | http://localhost/ | `bookstore-ingress`, needs an ingress-nginx controller |
+
+Tested on Docker Desktop Kubernetes (kind provisioner), which does not publish NodePorts on the host. There, use port-forwarding on the same ports:
+
+```bash
+kubectl port-forward -n bookstore svc/frontend 30080:80
+kubectl port-forward -n monitoring svc/prometheus 30090:9090
+kubectl port-forward -n monitoring svc/grafana 30030:3000
+```
+
+## Project structure
+
+| Path | Purpose |
+|---|---|
+| `frontend/Dockerfile` | Multi-stage build: `node:22-alpine` builds the Vite app, `nginx:1.27-alpine` serves it |
+| `backend/Dockerfile` | `node:22-alpine`, production dependencies only, non-root `node` user, HEALTHCHECK |
+| `k8s/00`–`08` | Namespace, ConfigMap, Secret, PVC, PostgreSQL, backend, frontend, Ingress, HPA |
+| `prometheus/prometheus.yml` | Prometheus scrape configuration |
+| `k8s/monitoring/` | Prometheus (with RBAC), kube-state-metrics, Grafana |
+| `grafana/dashboards/online-bookstore-monitoring.json` | Grafana dashboard export |
+| `grafana/provisioning/` | Grafana data source, dashboard provider and 5xx alert rule |
+| `scripts/generate-traffic.sh` / `.ps1` | Demo traffic and controlled HTTP 5xx errors for the alert test |
+
+## Q1: Build, push and deploy
+
+```bash
+# Build and push the images
+docker build -t arnavbhardwaj123/bookstore-backend:1.0.1 ./backend
+docker build -t arnavbhardwaj123/bookstore-frontend:1.0.0 ./frontend
+docker push arnavbhardwaj123/bookstore-backend:1.0.1
+docker push arnavbhardwaj123/bookstore-frontend:1.0.0
+
+# Deploy
+kubectl apply -f k8s/
+```
+
+- The backend gets its connection string only from the `DATABASE_URL` environment variable. It is built from ConfigMap `bookstore-config` (`DB_HOST=postgres.bookstore.svc.cluster.local`, `DB_PORT`, `DB_NAME`) and Secret `bookstore-db-secret` (`POSTGRES_USER`, `POSTGRES_PASSWORD`).
+- Requests and limits are set for every container. The backend has liveness and readiness probes on `/health`.
+
+### Verification
+
+```bash
+kubectl get pods -n bookstore      # all Pods Running and READY 1/1
+kubectl get svc -n bookstore       # backend and postgres ClusterIP, frontend NodePort 30080
+kubectl get pvc -n bookstore       # postgres-pvc Bound
+
+curl http://localhost:30080/api/books
+curl -X POST http://localhost:30080/api/orders -H "Content-Type: application/json" -d '{"bookIds":[1]}'
+# -> {"message":"Demo order accepted","bookIds":[1],"orderId":"ORD-..."}
+
+# Persistence: data survives a PostgreSQL Pod restart
+kubectl delete pod -n bookstore -l app=postgres
+kubectl wait --for=condition=Ready pod -l app=postgres -n bookstore --timeout=120s
+curl http://localhost:30080/api/books
+```
+
+## Q2: Reproduce the monitoring setup
+
+```bash
+kubectl apply -f k8s/monitoring/00-namespace.yaml
+kubectl create configmap prometheus-config -n monitoring --from-file=prometheus/prometheus.yml
+kubectl create configmap grafana-datasources -n monitoring --from-file=grafana/provisioning/datasources/
+kubectl create configmap grafana-dashboard-provider -n monitoring --from-file=grafana/provisioning/dashboards/
+kubectl create configmap grafana-alerting -n monitoring --from-file=grafana/provisioning/alerting/
+kubectl create configmap grafana-dashboards -n monitoring --from-file=grafana/dashboards/
+kubectl apply -f k8s/monitoring/
+kubectl get pods -n monitoring
+```
+
+- **Metrics:** the backend exposes `http_requests_total{method, route, status_code}` and the default process metrics (prom-client) at `/metrics`.
+- **Scraping:** Prometheus discovers the `backend` Service endpoints in the `bookstore` namespace. Check http://localhost:30090/targets: `bookstore-backend` should be 2/2 UP. Prometheus also scrapes kubelet cAdvisor and kube-state-metrics.
+- **Grafana:** the data source, the **Online Bookstore Monitoring** dashboard and the alert rule are provisioned automatically from the files in `grafana/`.
+
+### PromQL queries
+
+| Query | Meaning |
+|---|---|
+| `sum(rate(http_requests_total[5m]))` | Total backend requests per second, averaged over 5 minutes |
+| `sum by (status_code) (http_requests_total)` | Cumulative request count for each HTTP status code since the Pods started |
+| `sum(rate(container_cpu_usage_seconds_total{namespace="bookstore", container!="", container!="POD"}[5m]))` | CPU cores used by all bookstore containers. The filters drop the Pod-level series and the pause container. |
+
+### Dashboard panels
+
+1. HTTP request rate
+2. HTTP requests by status code
+3. Backend CPU usage
+4. Backend Pod availability (kube-state-metrics)
+5. Request rate by status code
+6. HTTP 5xx error rate (%)
+
+### Alert: "Bookstore API - HTTP 5xx error rate above 5%"
+
+- **Condition:** the 5xx error rate is above 5% **and** user traffic is above 0.1 req/s. The traffic guard avoids false alerts when the service is idle. `/metrics` and `/health` are excluded from both the error rate and the traffic.
+- **Timing:** evaluated every 1m, with a pending period of 2m, so the condition must hold for 2 consecutive minutes.
+- **Demonstration:** `GET /api/simulate-error` returns HTTP 500. Send traffic where 30% of requests go to that endpoint:
+
+```bash
+BASE_URL=http://localhost:30080 ERROR_PERCENT=30 DURATION=330 sh scripts/generate-traffic.sh
+# PowerShell: .\scripts\generate-traffic.ps1 -ErrorPercent 30 -Seconds 330
+```
+
+In Grafana → Alerting → Alert rules, the rule moves Normal → Pending → Firing. It returns to Normal once the errors stop.
+
+## Cleanup
+
+```bash
+kubectl delete namespace bookstore monitoring
+kubectl delete clusterrole,clusterrolebinding prometheus kube-state-metrics
+```
